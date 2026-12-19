@@ -14,7 +14,8 @@ module fortmcp
     integer, parameter, public :: MCP_FRAME_BARE_JSON = 0
     integer, parameter, public :: MCP_FRAME_CONTENT_LENGTH = 1
 
-    integer, parameter :: MAX_LINE = 32768
+    ! a message: edits and documents sent as arguments can be long
+    integer, parameter :: MAX_LINE = 1048576
     integer, parameter :: MAX_ACTIONS = 32
     integer, parameter :: MCP_READ_OK = 0
     integer, parameter :: MCP_READ_EOF = -1
@@ -27,8 +28,17 @@ module fortmcp
         character(len=256) :: description = ' '
     end type mcp_tool_t
 
+    type, public :: mcp_named_tool_t
+        !! A tool of its own: its input's JSON Schema and its annotations
+        !! (readOnlyHint, destructiveHint, ...) as JSON objects.
+        character(len=:), allocatable :: name, description, schema, annotations
+    end type mcp_named_tool_t
+
     type, public :: mcp_server_t
         type(mcp_tool_t) :: tool
+        ! tools with their own schemas; when there are any, they are listed
+        ! instead of the one tool with an action argument
+        type(mcp_named_tool_t), allocatable :: tools(:)
         integer :: framing_mode = MCP_FRAME_BARE_JSON
         character(len=32) :: protocol_version = ' '
         character(len=64) :: action_names(MAX_ACTIONS) = ' '
@@ -47,12 +57,12 @@ module fortmcp
     end interface
 
     public :: mcp_action_handler
-    public :: mcp_server_init, mcp_server_add_action, mcp_server_run
+    public :: mcp_server_init, mcp_server_add_action, mcp_server_add_tool, mcp_server_run
     public :: mcp_read_message, mcp_send_response, mcp_input_buffered
     public :: mcp_make_initialize_response
     public :: mcp_make_tools_list_response
     public :: mcp_make_tool_text_response
-    public :: mcp_make_tool_json_response
+    public :: mcp_make_tool_json_response, mcp_handle_tools_call
     public :: mcp_extract_action, mcp_extract_id
     public :: mcp_extract_param
 
@@ -100,6 +110,30 @@ contains
         s%action_names(s%n_actions) = trim(action_name)
         s%action_descs(s%n_actions) = trim(description)
     end subroutine mcp_server_add_action
+
+    subroutine mcp_server_add_tool(s, name, description, schema, annotations)
+        !! A tool with its own input schema (a JSON Schema object). Its calls
+        !! reach the handler with the tool's name as the action. A handler's
+        !! result that is a JSON object with "content" is sent as the call's
+        !! result as it is (images, structuredContent), other results as text.
+        type(mcp_server_t), intent(inout) :: s
+        character(len=*), intent(in) :: name, description, schema
+        character(len=*), intent(in), optional :: annotations
+        type(mcp_named_tool_t) :: t
+        type(mcp_named_tool_t), allocatable :: grown(:)
+        integer :: n
+        t%name = name
+        t%description = description
+        t%schema = schema
+        t%annotations = ''
+        if (present(annotations)) t%annotations = annotations
+        n = 0
+        if (allocated(s%tools)) n = size(s%tools)
+        allocate (grown(n + 1))
+        if (n > 0) grown(1:n) = s%tools
+        grown(n + 1) = t
+        call move_alloc(grown, s%tools)
+    end subroutine mcp_server_add_tool
 
     subroutine mcp_server_run(s, handler)
         type(mcp_server_t), intent(inout) :: s
@@ -388,7 +422,22 @@ contains
         character(len=:), allocatable, intent(out) :: response
         integer :: i
         character(len=MAX_LINE) :: enum_json
+        character(len=:), allocatable :: list
 
+        if (allocated(s%tools)) then
+            if (size(s%tools) > 0) then
+                list = ''
+                do i = 1, size(s%tools)
+                    if (i > 1) list = list//','
+                    list = list//'{"name":"'//s%tools(i)%name//'","description":"'// &
+                        json_escape(s%tools(i)%description)//'","inputSchema":'//s%tools(i)%schema
+                    if (len(s%tools(i)%annotations) > 0) list = list//',"annotations":'//s%tools(i)%annotations
+                    list = list//'}'
+                end do
+                response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)//',"result":{"tools":['//list//']}}'
+                return
+            end if
+        end if
         enum_json = ' '
         if (s%n_actions > 0) then
             do i = 1, s%n_actions
@@ -506,11 +555,32 @@ contains
         character(len=:), allocatable, intent(out) :: response
         logical, intent(out) :: is_error
         character(len=:), allocatable :: action, params, handler_result
+        integer :: i
 
         response = ''
         is_error = .false.
-        call mcp_extract_param(line, 'params.arguments.action', action)
         call mcp_extract_param(line, 'params', params)
+        if (allocated(s%tools)) then
+            if (size(s%tools) > 0) then
+                call mcp_extract_param(line, 'params.name', action)
+                if (.not. any([(s%tools(i)%name == action, i = 1, size(s%tools))])) then
+                    if (len_trim(id_str) > 0) &
+                        call mcp_make_error_response(id_str, -32602, 'unknown tool '//action, response)
+                    return
+                end if
+                call handler(action, params, handler_result, is_error)
+                if (len_trim(id_str) == 0) return
+                if (index(adjustl(handler_result), '{"content":') == 1) then
+                    ! the handler's own result: its content and isError
+                    response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)//',"result":'// &
+                        trim(adjustl(handler_result))//'}'
+                else
+                    call mcp_make_tool_text_response(id_str, handler_result, is_error, response)
+                end if
+                return
+            end if
+        end if
+        call mcp_extract_param(line, 'params.arguments.action', action)
         if (len_trim(action) == 0) then
             if (len_trim(id_str) > 0) &
                 call mcp_make_error_response(id_str, -32602, 'missing action', response)
