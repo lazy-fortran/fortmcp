@@ -22,6 +22,7 @@ program test_mcp
     call test_mcp_json_response(suite)
     call test_mcp_extract_action(suite)
     call test_mcp_extract_id(suite)
+    call test_mcp_key_order(suite)
     call test_mcp_extract_param(suite)
     call test_mcp_framing_detect(suite)
     call test_suite_summary(suite)
@@ -150,6 +151,21 @@ contains
         call test_assert(suite, len_trim(action) == 0, &
             'missing method returns empty action')
     end subroutine test_mcp_extract_action
+
+    subroutine test_mcp_key_order(suite)
+        !! Members in any order: Claude Code sends the id last, after params.
+        type(test_suite_t), intent(inout) :: suite
+        character(len=:), allocatable :: id, method, version
+        character(len=*), parameter :: line = '{"method":"initialize","params":{"protocolVersion":' // &
+            '"2025-11-25","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}}},' // &
+            '"clientInfo":{"name":"claude-code","version":"2.1.330"}},"jsonrpc":"2.0","id":0}'
+        call mcp_extract_id(line, id)
+        call mcp_extract_action(line, method)
+        call mcp_extract_param(line, 'params.protocolVersion', version)
+        call test_assert_equal_str(suite, id, '0', 'the id after params')
+        call test_assert_equal_str(suite, method, 'initialize', 'the method before params')
+        call test_assert_equal_str(suite, version, '2025-11-25', 'a member of params')
+    end subroutine test_mcp_key_order
 
     subroutine test_mcp_extract_id(suite)
         type(test_suite_t), intent(inout) :: suite
