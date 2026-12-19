@@ -5,7 +5,7 @@ program test_mcp
     use fortstd_json_build, only: json_builder_t
     use fortmcp, only: MCP_FRAME_BARE_JSON, MCP_FRAME_CONTENT_LENGTH, &
         MCP_FRAME_UNKNOWN, mcp_server_t, mcp_server_init, &
-        mcp_server_add_action, mcp_make_initialize_response, &
+        mcp_server_add_action, mcp_server_add_tool, mcp_handle_tools_call, mcp_make_initialize_response, &
         mcp_make_tools_list_response, &
         mcp_make_tool_text_response, &
         mcp_make_tool_json_response, &
@@ -17,6 +17,7 @@ program test_mcp
     call test_suite_init(suite, 'fortmcp')
     call test_mcp_initialize_response(suite)
     call test_mcp_tools_list_response(suite)
+    call test_mcp_named_tools(suite)
     call test_mcp_text_response(suite)
     call test_mcp_json_response(suite)
     call test_mcp_extract_action(suite)
@@ -61,6 +62,51 @@ contains
         call test_assert(suite, index(response, '"required":["action"]') > 0, &
             'tools list requires action')
     end subroutine test_mcp_tools_list_response
+
+    subroutine test_mcp_named_tools(suite)
+        !! Tools with their own schemas are listed as such, and a call
+        !! reaches the handler by the tool's name; a result with content
+        !! goes out as the handler wrote it.
+        type(test_suite_t), intent(inout) :: suite
+        type(mcp_server_t) :: s
+        character(len=:), allocatable :: response
+        logical :: is_error
+
+        call mcp_server_init(s, 'demo', 'Fortran MCP server')
+        call mcp_server_add_tool(s, 'read', 'Read a file', &
+            '{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]}', &
+            '{"readOnlyHint":true}')
+        call mcp_server_add_tool(s, 'look', 'A picture', '{"type":"object"}')
+        call mcp_make_tools_list_response('3', s, response)
+        call test_assert(suite, index(response, '{"name":"read","description":"Read a file","inputSchema":' // &
+            '{"type":"object","properties":{"file":{"type":"string"}},"required":["file"]},' // &
+            '"annotations":{"readOnlyHint":true}}') > 0, 'a named tool listed with its schema and annotations')
+        call test_assert(suite, index(response, '"action"') == 0, 'no action argument beside named tools')
+        call mcp_handle_tools_call(s, '4', '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":' // &
+            '{"name":"read","arguments":{"file":"a.txt"}}}', named_handler, response, is_error)
+        call test_assert(suite, index(response, '"text":"read a.txt"') > 0, 'a call reaches the tool by name')
+        call mcp_handle_tools_call(s, '5', '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":' // &
+            '{"name":"look","arguments":{}}}', named_handler, response, is_error)
+        call test_assert(suite, index(response, '"id":5,"result":{"content":[{"type":"image"') > 0, &
+            'a result with content sent as written')
+        call mcp_handle_tools_call(s, '6', '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":' // &
+            '{"name":"write","arguments":{}}}', named_handler, response, is_error)
+        call test_assert(suite, index(response, 'unknown tool write') > 0, 'an unknown tool refused')
+    end subroutine test_mcp_named_tools
+
+    subroutine named_handler(action, params, response, is_error)
+        character(len=*), intent(in) :: action, params
+        character(len=:), allocatable, intent(out) :: response
+        logical, intent(out) :: is_error
+        character(len=:), allocatable :: file
+        is_error = .false.
+        if (action == 'look') then
+            response = '{"content":[{"type":"image","data":"AA==","mimeType":"image/png"}],"isError":false}'
+            return
+        end if
+        call mcp_extract_param(params, 'arguments.file', file)
+        response = action // ' ' // file
+    end subroutine named_handler
 
     subroutine test_mcp_text_response(suite)
         type(test_suite_t), intent(inout) :: suite
