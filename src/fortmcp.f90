@@ -872,8 +872,9 @@ contains
                 else if (text(p:p) == close_ch) then
                     depth = depth - 1
                     if (depth == 0) then
+                        ! past the closing bracket, where the next member starts
                         value_end = p
-                        pos_out = p
+                        pos_out = p + 1
                         return
                     end if
                 end if
