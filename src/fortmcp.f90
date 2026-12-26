@@ -4,9 +4,11 @@ module fortmcp
     !! framed as bare JSON lines or by Content-Length headers as the client
     !! sends them.
     use fortstd_json_build, only: json_builder_t
+    use fortstd_program, only: input_read
+    use fortstd_status, only: status_t
     use fortstd_string, only: to_lower
+    use fortstd_system, only: time_steady
     use, intrinsic :: iso_fortran_env, only: int64, output_unit
-    use, intrinsic :: iso_c_binding, only: c_int, c_char
     implicit none
     private
 
@@ -65,16 +67,6 @@ module fortmcp
     public :: mcp_make_tool_json_response, mcp_handle_tools_call
     public :: mcp_extract_action, mcp_extract_id
     public :: mcp_extract_param
-
-    interface
-        integer(c_int) function input_bytes(bytes, capacity, timeout_ms) &
-                bind(C, name='fortmcp_stdin_input')
-            import :: c_int, c_char
-            character(kind=c_char), intent(out) :: bytes(*)
-            integer(c_int), intent(in), value :: capacity, timeout_ms
-        end function input_bytes
-    end interface
-
 
     !! Input read from stdin but not yet returned as a message.
     character(:), allocatable, save :: buffered, payload
@@ -249,11 +241,10 @@ contains
         logical, intent(out) :: eof
         integer, intent(out) :: read_status
         integer, intent(in), optional :: timeout_ms
-        character(kind=c_char) :: bytes(4096)
-        character(len=4096) :: chunk
-        character(:), allocatable :: text, length_text
-        integer :: i, n, newline, take, wait_ms, limit, ios
-        integer(int64) :: started, now, rate
+        character(:), allocatable :: text, length_text, bytes
+        type(status_t) :: status
+        integer :: i, n, newline, take, limit, ios
+        integer(int64) :: deadline
         logical :: read_attempted
 
         line = ' '
@@ -267,10 +258,11 @@ contains
         if (.not. allocated(buffered)) buffered = ''
         if (.not. allocated(payload)) payload = ''
         limit = min(max_len, len(line))
-        wait_ms = -1
-        if (present(timeout_ms)) wait_ms = timeout_ms
+        deadline = huge(deadline)
+        if (present(timeout_ms)) then
+            if (timeout_ms >= 0) deadline = time_steady() + 1000000_int64 * timeout_ms
+        end if
         read_attempted = .false.
-        call system_clock(started, rate)
         do
             if (body_remaining > 0) then
                 take = min(body_remaining, len(buffered))
@@ -346,19 +338,10 @@ contains
                     buffered = ''
                 end if
             end if
-            if (present(timeout_ms)) then
-                if (timeout_ms >= 0) then
-                    call system_clock(now)
-                    wait_ms = max(0, timeout_ms - &
-                        int((now - started) * 1000_int64 / max(1_int64, rate)))
-                    if (read_attempted .and. wait_ms == 0) return
-                end if
-            end if
-            n = int(input_bytes(bytes, 4096_c_int, int(wait_ms, c_int)))
+            if (read_attempted .and. time_steady() >= deadline) return
+            call input_read(bytes, eof, status, deadline - time_steady())
             read_attempted = .true.
-            if (n == 0) return
-            if (n < 0) then
-                eof = n == -1
+            if (eof .or. .not. status%ok()) then
                 read_status = MCP_READ_TOO_LARGE
                 if (eof) then
                     eof = len(buffered) == 0 .and. .not. saw_header .and. &
@@ -373,10 +356,8 @@ contains
                 discarding_line = .false.
                 return
             end if
-            do i = 1, n
-                chunk(i:i) = bytes(i)
-            end do
-            buffered = buffered // chunk(:n)
+            if (len(bytes) == 0) return
+            buffered = buffered // bytes
         end do
     end subroutine mcp_read_message
 

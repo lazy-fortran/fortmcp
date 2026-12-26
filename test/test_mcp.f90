@@ -1,10 +1,14 @@
 program test_mcp
+    use, intrinsic :: iso_fortran_env, only: int64, output_unit
+    use fortstd_program
+    use fortstd_status, only: status_t
+    use fortstd_system, only: program_own, time_steady
     use fortstd_test, only: test_suite_t, test_suite_init, test_assert, &
         test_assert_equal_str, test_assert_equal_int, &
         test_suite_summary, test_suite_exit
     use fortstd_json_build, only: json_builder_t
     use fortmcp, only: MCP_FRAME_BARE_JSON, MCP_FRAME_CONTENT_LENGTH, &
-        MCP_FRAME_UNKNOWN, mcp_server_t, mcp_server_init, &
+        MCP_FRAME_UNKNOWN, mcp_server_t, mcp_server_init, mcp_read_message, &
         mcp_server_add_action, mcp_server_add_tool, mcp_handle_tools_call, mcp_make_initialize_response, &
         mcp_make_tools_list_response, &
         mcp_make_tool_text_response, &
@@ -13,7 +17,13 @@ program test_mcp
     implicit none
 
     type(test_suite_t) :: suite
+    character(len=6) :: role
 
+    call get_command_argument(1, role)
+    if (role == 'listen') then
+        call listen()
+        stop
+    end if
     call test_suite_init(suite, 'fortmcp')
     call test_mcp_initialize_response(suite)
     call test_mcp_tools_list_response(suite)
@@ -25,10 +35,107 @@ program test_mcp
     call test_mcp_key_order(suite)
     call test_mcp_extract_param(suite)
     call test_mcp_framing_detect(suite)
+    call test_reading(suite)
     call test_suite_summary(suite)
     call test_suite_exit(suite)
 
 contains
+
+    subroutine listen()
+        !! The other end of `test_reading`: one line for each message.
+        character(len=30) :: line
+        integer :: framing, status
+        integer(int64) :: before
+        logical :: eof
+        framing = MCP_FRAME_UNKNOWN
+        do
+            before = time_steady()
+            call mcp_read_message(line, 20, framing, eof, status, timeout_ms=200)
+            if (status == 1 .and. time_steady() - before < 200000000_int64) line = 'early'
+            write (*, '(i0,1x,a)') status, trim(line)
+            flush (output_unit)
+            if (eof) exit
+        end do
+    end subroutine listen
+
+    subroutine test_reading(suite)
+        !! Messages in pieces, several at once, too long and cut off.
+        type(test_suite_t), intent(inout) :: suite
+        character(len=*), parameter :: LF = achar(10), CRLF = achar(13)//LF
+        type(job_t) :: job
+        type(program_t) :: run
+        type(queue_t) :: queue
+        type(status_t) :: st
+        character(len=:), allocatable :: heard
+
+        call program_own(job%program, st)
+        call job%arguments%push('listen')
+        job%input%kind = STREAM_PIPE
+        job%output%kind = STREAM_PIPE
+        call queue_open(queue, st)
+        call program_start(run, job, st)
+        call test_assert(suite, st%ok(), 'the reader starts')
+        call queue_read(queue, run%output, 1, st)
+        heard = ''
+        call tell(queue, run, '{"a":', heard)
+        call hear(queue, heard, '1 '//LF)
+        call test_assert(suite, index(heard, '1 '//LF) == 1, 'half a message is none', heard)
+        call tell(queue, run, '1}'//LF//'{"b":2}'//LF, heard)
+        call hear(queue, heard, '2}'//LF)
+        call test_assert(suite, index(heard, '0 {"a":1}'//LF//'0 {"b":2}'//LF) > 0, &
+            'its rest and a further one', heard)
+        call tell(queue, run, 'Content-Length: 7'//CRLF//CRLF//'{"c"'//LF, heard)
+        call tell(queue, run, ':3{"d":4}'//LF, heard)
+        call hear(queue, heard, '4}'//LF)
+        call test_assert(suite, index(heard, '0 {"c"'//LF//':3'//LF) > 0, &
+            'a message of a given length', heard)
+        call tell(queue, run, '{'//repeat('x', 5000)//LF//'{"e":5}'//LF, heard)
+        call hear(queue, heard, '5}'//LF)
+        call test_assert(suite, index(heard, '-2 '//LF) > 0, 'one that is too long is left out', heard)
+        call tell(queue, run, '{"f"', heard)
+        call hear(queue, heard, 'never', 400000000_int64)
+        call pipe_close(run%input, st)
+        call hear(queue, heard, '-1 '//LF)
+        call test_assert(suite, index(heard, '-2 '//LF//'-1 '//LF) > 0, &
+            'the end inside a message, then the end', heard)
+        call test_assert(suite, index(heard, 'early') == 0, 'no wait is too short', heard)
+        call queue_close(queue, st)
+        call program_close(run, st)
+    end subroutine test_reading
+
+    subroutine tell(queue, run, text, heard)
+        !! A pipe takes the next text only once this one is written.
+        type(queue_t), intent(inout) :: queue
+        type(program_t), intent(in) :: run
+        character(len=*), intent(in) :: text
+        character(len=:), allocatable, intent(inout) :: heard
+        type(event_t) :: event
+        type(status_t) :: st
+        call queue_write(queue, run%input, text, 2, st)
+        do while (st%ok())
+            call queue_wait(queue, event, st, 20000000000_int64)
+            if (event%kind == EVENT_DATA) heard = heard//event%text
+            if (event%kind == EVENT_WRITTEN .or. event%kind == EVENT_NONE) exit
+        end do
+    end subroutine tell
+
+    subroutine hear(queue, heard, awaited, limit)
+        !! Adds output until it contains `awaited`.
+        type(queue_t), intent(inout) :: queue
+        character(len=:), allocatable, intent(inout) :: heard
+        character(len=*), intent(in) :: awaited
+        integer(int64), intent(in), optional :: limit
+        type(event_t) :: event
+        type(status_t) :: st
+        integer(int64) :: deadline
+        deadline = time_steady() + 20000000000_int64
+        if (present(limit)) deadline = time_steady() + limit
+        do while (index(heard, awaited) == 0)
+            call queue_wait(queue, event, st, deadline - time_steady())
+            if (.not. st%ok() .or. event%kind == EVENT_NONE) return
+            if (event%kind == EVENT_DATA) heard = heard//event%text
+        end do
+    end subroutine hear
 
     subroutine test_mcp_initialize_response(suite)
         type(test_suite_t), intent(inout) :: suite
