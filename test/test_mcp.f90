@@ -2,6 +2,7 @@ program test_mcp
     use, intrinsic :: iso_fortran_env, only: int64, output_unit
     use fortstd_program
     use fortstd_status, only: status_t
+    use fortstd_string, only: replace_all
     use fortstd_system, only: program_own, time_steady
     use fortstd_test, only: test_suite_t, test_suite_init, test_assert, &
         test_assert_equal_str, test_assert_equal_int, &
@@ -114,7 +115,7 @@ contains
         call queue_write(queue, run%input, text, 2, st)
         do while (st%ok())
             call queue_wait(queue, event, st, 20000000000_int64)
-            if (event%kind == EVENT_DATA) heard = heard//event%text
+            if (event%kind == EVENT_DATA) heard = heard//replace_all(event%text, achar(13), '')
             if (event%kind == EVENT_WRITTEN .or. event%kind == EVENT_NONE) exit
         end do
     end subroutine tell
@@ -133,7 +134,7 @@ contains
         do while (index(heard, awaited) == 0)
             call queue_wait(queue, event, st, deadline - time_steady())
             if (.not. st%ok() .or. event%kind == EVENT_NONE) return
-            if (event%kind == EVENT_DATA) heard = heard//event%text
+            if (event%kind == EVENT_DATA) heard = heard//replace_all(event%text, achar(13), '')
         end do
     end subroutine hear
 
