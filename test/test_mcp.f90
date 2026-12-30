@@ -10,7 +10,7 @@ program test_mcp
     use fortstd_json_build, only: json_builder_t
     use fortmcp, only: MCP_FRAME_BARE_JSON, MCP_FRAME_CONTENT_LENGTH, &
         MCP_FRAME_UNKNOWN, mcp_server_t, mcp_server_init, mcp_read_message, &
-        mcp_server_add_action, mcp_server_add_tool, mcp_handle_tools_call, mcp_make_initialize_response, &
+        mcp_server_add_action, mcp_server_add_tool, mcp_answer, mcp_handle_tools_call, mcp_make_initialize_response, &
         mcp_make_tools_list_response, &
         mcp_make_tool_text_response, &
         mcp_make_tool_json_response, &
@@ -29,6 +29,7 @@ program test_mcp
     call test_mcp_initialize_response(suite)
     call test_mcp_tools_list_response(suite)
     call test_mcp_named_tools(suite)
+    call test_mcp_answers(suite)
     call test_mcp_text_response(suite)
     call test_mcp_json_response(suite)
     call test_mcp_extract_action(suite)
@@ -202,6 +203,32 @@ contains
             '{"name":"write","arguments":{}}}', named_handler, response, is_error)
         call test_assert(suite, index(response, 'unknown tool write') > 0, 'an unknown tool refused')
     end subroutine test_mcp_named_tools
+
+    subroutine test_mcp_answers(suite)
+        !! One message at a time, as a web server gets them.
+        type(test_suite_t), intent(inout) :: suite
+        type(mcp_server_t) :: s
+        character(len=:), allocatable :: response
+        logical :: is_last
+
+        call mcp_server_init(s, 'demo', 'Fortran MCP server')
+        call mcp_server_add_tool(s, 'read', 'Read a file', '{"type":"object"}')
+        call mcp_answer(s, '{"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}', &
+            named_handler, response)
+        call test_assert(suite, index(response, '"id":1,"result":{"protocolVersion":"2025-06-18"') > 0, 'initialize', response)
+        call mcp_answer(s, '{"id":2,"method":"tools/call","params":{"name":"read","arguments":{"file":"a}\"b"}}}', &
+            named_handler, response)
+        call test_assert(suite, index(response, '"id":2,"result":{"content"') > 0, &
+            'a brace and a quotation mark in a text are not of the message', response)
+        call mcp_answer(s, '{"method":"notifications/initialized"}', named_handler, response, is_last)
+        call test_assert(suite, response == '' .and. .not. is_last, 'no answer to a notification', response)
+        call mcp_answer(s, '{"id":"x","method":"other"}', named_handler, response)
+        call test_assert(suite, index(response, '"id":"x","error":{"code":-32601') > 0, 'an unknown method', response)
+        call mcp_answer(s, '[1]', named_handler, response)
+        call test_assert(suite, index(response, '"id":null,"error":{"code":-32700') > 0, 'no message', response)
+        call mcp_answer(s, '{"id":3,"method":"shutdown"}', named_handler, response, is_last)
+        call test_assert(suite, is_last .and. index(response, '"id":3,"result":null') > 0, 'the client is done', response)
+    end subroutine test_mcp_answers
 
     subroutine named_handler(action, params, response, is_error)
         character(len=*), intent(in) :: action, params

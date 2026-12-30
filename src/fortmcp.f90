@@ -3,7 +3,7 @@ module fortmcp
     !! that answers initialize, tools/list and tools/call, with messages
     !! framed as bare JSON lines or by Content-Length headers as the client
     !! sends them.
-    use fortstd_json_build, only: json_builder_t
+    use fortstd_json_build, only: json_builder_t, json_escape_into
     use fortstd_program, only: input_read
     use fortstd_status, only: status_t
     use fortstd_string, only: to_lower
@@ -59,7 +59,7 @@ module fortmcp
     end interface
 
     public :: mcp_action_handler
-    public :: mcp_server_init, mcp_server_add_action, mcp_server_add_tool, mcp_server_run
+    public :: mcp_server_init, mcp_server_add_action, mcp_server_add_tool, mcp_server_run, mcp_answer
     public :: mcp_read_message, mcp_send_response, mcp_input_buffered
     public :: mcp_make_initialize_response
     public :: mcp_make_tools_list_response
@@ -130,35 +130,14 @@ contains
     subroutine mcp_server_run(s, handler)
         type(mcp_server_t), intent(inout) :: s
         procedure(mcp_action_handler) :: handler
-        character(len=MAX_LINE) :: line
-        character(len=:), allocatable :: response
-        character(len=:), allocatable :: params
-        character(len=:), allocatable :: action
-        character(len=:), allocatable :: id_str
-        character(len=:), allocatable :: protocol_ver
-        character(len=:), allocatable :: method
-        character(len=:), allocatable :: handler_result
-        logical :: is_error
-        logical :: eof
+        character(len=:), allocatable :: line, response
+        logical :: eof, is_last
         integer :: read_status
 
-        do
-            line = ' '
-            response = ''
-            params = ''
-            action = ''
-            id_str = ''
-            protocol_ver = ''
-            method = ''
-            handler_result = ''
-            is_error = .false.
-
+        allocate (character(len=MAX_LINE) :: line)
+        is_last = .false.
+        do while (.not. is_last)
             call mcp_read_message(line, MAX_LINE, s%framing_mode, eof, read_status)
-            if (read_status == MCP_READ_TOO_LARGE) then
-                call mcp_make_error_response('', -32700, 'parse error', response)
-                call mcp_send_response(response, s%framing_mode)
-                cycle
-            end if
             if (read_status /= MCP_READ_OK .and. read_status /= MCP_READ_EOF) then
                 call mcp_make_error_response('', -32700, 'parse error', response)
                 call mcp_send_response(response, s%framing_mode)
@@ -166,65 +145,57 @@ contains
             end if
             if (eof) exit
             if (len_trim(line) == 0) cycle
-
-            if (.not. mcp_json_looks_like_object(trim(line))) then
-                call mcp_make_error_response('', -32700, 'parse error', response)
-                call mcp_send_response(response, s%framing_mode)
-                cycle
-            end if
-
-            call mcp_extract_action(line, method)
-            call mcp_extract_id(line, id_str)
-
-            if (len_trim(method) == 0) then
-                if (len_trim(id_str) > 0) then
-                    call mcp_make_error_response(id_str, -32600, &
-                        'invalid request', response)
-                    call mcp_send_response(response, s%framing_mode)
-                end if
-                cycle
-            end if
-
-            select case (trim(method))
-            case ('initialize')
-                if (len_trim(id_str) == 0) cycle
-                call mcp_extract_param(line, 'params.protocolVersion', protocol_ver)
-                if (len_trim(protocol_ver) == 0) protocol_ver = s%protocol_version
-                call mcp_make_initialize_response(id_str, trim(protocol_ver), &
-                    s%tool%name, response)
-                call mcp_send_response(response, s%framing_mode)
-            case ('notifications/initialized')
-                cycle
-            case ('ping')
-                if (len_trim(id_str) == 0) cycle
-                response = '{"jsonrpc":"2.0","id":'// &
-                    mcp_format_id(id_str)//',"result":{}}'
-                call mcp_send_response(response, s%framing_mode)
-            case ('tools/list')
-                if (len_trim(id_str) == 0) cycle
-                call mcp_make_tools_list_response(id_str, s, response)
-                call mcp_send_response(response, s%framing_mode)
-            case ('tools/call')
-                call mcp_handle_tools_call(s, id_str, line, &
-                    handler, response, is_error)
-                if (len_trim(response) > 0) &
-                    call mcp_send_response(response, s%framing_mode)
-            case ('shutdown')
-                response = '{"jsonrpc":"2.0","id":'// &
-                    mcp_format_id(id_str)//',"result":null}'
-                if (len_trim(id_str) > 0) then
-                    call mcp_send_response(response, s%framing_mode)
-                end if
-                exit
-            case default
-                if (len_trim(id_str) > 0) then
-                    call mcp_make_error_response(id_str, -32601, &
-                        'method not found', response)
-                    call mcp_send_response(response, s%framing_mode)
-                end if
-            end select
+            call mcp_answer(s, trim(line), handler, response, is_last)
+            if (len(response) > 0) call mcp_send_response(response, s%framing_mode)
         end do
     end subroutine mcp_server_run
+
+    subroutine mcp_answer(s, message, handler, response, is_last)
+        !! The answer to one message, for a server that gets it another way
+        !! than over stdin, for example by HTTP. It is empty if the client
+        !! waits for none. Several threads may answer at the same time if the
+        !! handler allows it.
+        type(mcp_server_t), intent(in) :: s
+        character(len=*), intent(in) :: message
+        procedure(mcp_action_handler) :: handler
+        character(len=:), allocatable, intent(out) :: response
+        logical, intent(out), optional :: is_last       !! the client is done
+        character(len=:), allocatable :: id_str, id, method, protocol_ver
+        logical :: is_error
+
+        response = ''
+        if (present(is_last)) is_last = .false.
+        if (.not. mcp_json_looks_like_object(message)) then
+            call mcp_make_error_response('', -32700, 'parse error', response)
+            return
+        end if
+        call mcp_extract_action(message, method)
+        call mcp_extract_id(message, id_str)
+        if (method == 'tools/call') then
+            call mcp_handle_tools_call(s, id_str, message, handler, response, is_error)
+            return
+        end if
+        if (method == 'shutdown' .and. present(is_last)) is_last = .true.
+        if (len_trim(id_str) == 0) return
+        call format_id(id_str, id)
+        select case (method)
+        case ('')
+            call mcp_make_error_response(id_str, -32600, 'invalid request', response)
+        case ('initialize')
+            call mcp_extract_param(message, 'params.protocolVersion', protocol_ver)
+            if (len_trim(protocol_ver) == 0) protocol_ver = trim(s%protocol_version)
+            call mcp_make_initialize_response(id_str, protocol_ver, trim(s%tool%name), response)
+        case ('notifications/initialized')
+        case ('ping')
+            response = '{"jsonrpc":"2.0","id":'//id//',"result":{}}'
+        case ('tools/list')
+            call mcp_make_tools_list_response(id_str, s, response)
+        case ('shutdown')
+            response = '{"jsonrpc":"2.0","id":'//id//',"result":null}'
+        case default
+            call mcp_make_error_response(id_str, -32601, 'method not found', response)
+        end select
+    end subroutine mcp_answer
 
     logical function mcp_input_buffered() result(pending)
         !! Bytes of a further message, or part of one, are held in memory. A
@@ -390,8 +361,10 @@ contains
         character(len=*), intent(in) :: proto_ver
         character(len=*), intent(in) :: server_name
         character(len=:), allocatable, intent(out) :: response
+        character(len=:), allocatable :: id
 
-        response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)//','// &
+        call format_id(id_str, id)
+        response = '{"jsonrpc":"2.0","id":'//id//','// &
             '"result":{"protocolVersion":"'//trim(proto_ver)//'",'// &
             '"capabilities":{"tools":{"listChanged":false}},'// &
             '"serverInfo":{"name":"'//trim(server_name)//'","version":"0.1.0"}}}'
@@ -401,37 +374,38 @@ contains
         character(len=*), intent(in) :: id_str
         type(mcp_server_t), intent(in) :: s
         character(len=:), allocatable, intent(out) :: response
+        character(len=:), allocatable :: id
         integer :: i
-        character(len=MAX_LINE) :: enum_json
-        character(len=:), allocatable :: list
+        character(len=:), allocatable :: enum_json, list, escaped
 
+        call format_id(id_str, id)
         if (allocated(s%tools)) then
             if (size(s%tools) > 0) then
                 list = ''
                 do i = 1, size(s%tools)
                     if (i > 1) list = list//','
-                    list = list//'{"name":"'//s%tools(i)%name//'","description":"'// &
-                        json_escape(s%tools(i)%description)//'","inputSchema":'//s%tools(i)%schema
+                    call json_escape_into(s%tools(i)%description, escaped)
+                    list = list//'{"name":"'//s%tools(i)%name//'","description":"'//escaped//'","inputSchema":'//s%tools(i)%schema
                     if (len(s%tools(i)%annotations) > 0) list = list//',"annotations":'//s%tools(i)%annotations
                     list = list//'}'
                 end do
-                response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)//',"result":{"tools":['//list//']}}'
+                response = '{"jsonrpc":"2.0","id":'//id//',"result":{"tools":['//list//']}}'
                 return
             end if
         end if
-        enum_json = ' '
+        enum_json = ''
         if (s%n_actions > 0) then
             do i = 1, s%n_actions
-                if (i > 1) enum_json = trim(enum_json)//','
-                enum_json = trim(enum_json)//'"'//trim(s%action_names(i))//'"'
+                if (i > 1) enum_json = enum_json//','
+                enum_json = enum_json//'"'//trim(s%action_names(i))//'"'
             end do
         end if
 
-        response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)//','// &
+        response = '{"jsonrpc":"2.0","id":'//id//','// &
             '"result":{"tools":[{"name":"'//trim(s%tool%name)//'",'// &
             '"description":"'//trim(s%tool%description)//'",'// &
             '"inputSchema":{"type":"object","properties":{'// &
-            '"action":{"type":"string","enum":['//trim(enum_json)//'],'// &
+            '"action":{"type":"string","enum":['//enum_json//'],'// &
             '"description":"Action to run"}},'// &
             '"required":["action"]}}]}}'
     end subroutine mcp_make_tools_list_response
@@ -442,12 +416,14 @@ contains
         character(len=*), intent(in) :: text
         logical, intent(in) :: is_error
         character(len=:), allocatable, intent(out) :: response
+        character(len=:), allocatable :: id
         character(len=:), allocatable :: escaped
 
-        escaped = json_escape(text)
-        response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)// &
+        call format_id(id_str, id)
+        call json_escape_into(trim(text), escaped)
+        response = '{"jsonrpc":"2.0","id":'//id// &
             ',"result":{"content":[{"type":"text","text":"'// &
-            trim(escaped)//'"}],"isError":'// &
+            escaped//'"}],"isError":'// &
             mcp_bool_to_json(is_error)//'}}'
     end subroutine mcp_make_tool_text_response
 
@@ -457,11 +433,13 @@ contains
         type(json_builder_t), intent(in) :: jb
         logical, intent(in) :: is_error
         character(len=:), allocatable, intent(out) :: response
-        character(len=MAX_LINE) :: json_text
+        character(len=:), allocatable :: id
+        character(len=:), allocatable :: json_text
 
+        call format_id(id_str, id)
         json_text = jb%buf%buf
         if (len_trim(json_text) == 0) json_text = '{}'
-        response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)// &
+        response = '{"jsonrpc":"2.0","id":'//id// &
             ',"result":{"content":[{"type":"text","text":'// &
             trim(json_text)//'}],"isError":'// &
             mcp_bool_to_json(is_error)//'}}'
@@ -504,7 +482,7 @@ contains
         character(len=*), intent(in) :: param_name
         character(len=:), allocatable, intent(out) :: value
 
-        character(len=MAX_LINE) :: raw_value
+        character(len=:), allocatable :: raw_value
         logical :: found
 
         call mcp_json_find_value(trim(line), trim(param_name), raw_value, found)
@@ -534,10 +512,12 @@ contains
         character(len=*), intent(in) :: id_str, line
         procedure(mcp_action_handler) :: handler
         character(len=:), allocatable, intent(out) :: response
+        character(len=:), allocatable :: id
         logical, intent(out) :: is_error
         character(len=:), allocatable :: action, params, handler_result
         integer :: i
 
+        call format_id(id_str, id)
         response = ''
         is_error = .false.
         call mcp_extract_param(line, 'params', params)
@@ -553,7 +533,7 @@ contains
                 if (len_trim(id_str) == 0) return
                 if (index(adjustl(handler_result), '{"content":') == 1) then
                     ! the handler's own result: its content and isError
-                    response = '{"jsonrpc":"2.0","id":'//mcp_format_id(id_str)//',"result":'// &
+                    response = '{"jsonrpc":"2.0","id":'//id//',"result":'// &
                         trim(adjustl(handler_result))//'}'
                 else
                     call mcp_make_tool_text_response(id_str, handler_result, is_error, response)
@@ -577,8 +557,10 @@ contains
         integer, intent(in) :: code
         character(len=*), intent(in) :: msg
         character(len=:), allocatable, intent(out) :: response
+        character(len=:), allocatable :: id
+        call format_id(id_str, id)
         response = '{"jsonrpc":"2.0","id":'// &
-            mcp_format_id(id_str)//',"error":{'// &
+            id//',"error":{'// &
             '"code":'//mcp_int_to_string(code)//','// &
             '"message":"'//trim(msg)//'"}}'
     end subroutine mcp_make_error_response
@@ -593,9 +575,11 @@ contains
         end if
     end function mcp_bool_to_json
 
-    function mcp_format_id(id_str) result(out)
+    subroutine format_id(id_str, out)
+        !! A subroutine: functions with a result of deferred length are not
+        !! safe between threads with gfortran.
         character(len=*), intent(in) :: id_str
-        character(len=:), allocatable :: out
+        character(len=:), allocatable, intent(out) :: out
 
         if (len_trim(id_str) == 0) then
             out = 'null'
@@ -604,7 +588,7 @@ contains
         else
             out = '"'//trim(adjustl(id_str))//'"'
         end if
-    end function mcp_format_id
+    end subroutine format_id
 
     function is_integer_literal(s) result(ok)
         character(len=*), intent(in) :: s
@@ -628,40 +612,6 @@ contains
             end if
         end do
     end function is_integer_literal
-
-    function json_escape(s) result(out)
-        character(len=*), intent(in) :: s
-        character(len=:), allocatable :: out
-        integer :: i, len_s, code
-        character(len=6) :: esc
-        character :: c
-
-        out = ''
-        len_s = len_trim(s)
-        do i = 1, len_s
-            c = s(i:i)
-            select case (c)
-            case ('"')
-                out = out // '\"'
-            case ('\')
-                out = out // '\\'
-            case (achar(10))
-                out = out // '\n'
-            case (achar(13))
-                out = out // '\r'
-            case (achar(9))
-                out = out // '\t'
-            case default
-                code = iachar(c)
-                if (code < 32) then
-                    write(esc, '(A2,Z4.4)') '\u', code
-                    out = out // esc
-                else
-                    out = out // c
-                end if
-            end select
-        end do
-    end function json_escape
 
     function mcp_int_to_string(i) result(s)
         integer, intent(in) :: i
@@ -690,7 +640,7 @@ contains
             if (in_str) then
                 if (escaped) then
                     escaped = .false.
-                else if (s(i:i) == '\\') then
+                else if (s(i:i) == '\') then
                     escaped = .true.
                 else if (s(i:i) == '"') then
                     in_str = .false.
@@ -774,7 +724,7 @@ contains
         do while (pos_out <= len(text))
             if (escaped) then
                 escaped = .false.
-            else if (text(pos_out:pos_out) == '\\') then
+            else if (text(pos_out:pos_out) == '\') then
                 escaped = .true.
             else if (text(pos_out:pos_out) == '"') then
                 val_end = pos_out - 1
@@ -920,7 +870,7 @@ contains
     subroutine mcp_json_find_value(json_text, path, value, found)
         character(len=*), intent(in) :: json_text
         character(len=*), intent(in) :: path
-        character(len=MAX_LINE), intent(out) :: value
+        character(len=:), allocatable, intent(out) :: value
         logical, intent(out) :: found
 
         integer :: segment_start, segment_end
@@ -928,7 +878,7 @@ contains
         integer :: value_start, value_end, i
         character(len=128) :: segment
 
-        value = ' '
+        value = ''
         found = .false.
         segment_start = 1
         search_start = first_non_ws_index(json_text)
